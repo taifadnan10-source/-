@@ -331,6 +331,8 @@ th{background:var(--surface2)}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>window.jkReady=new Promise((res,rej)=>{window.jkResolve=res;window.jkReject=rej});</script>
+<script type="module" src="firebase-adapter.js"></script>
 <script>
 (function(){
 'use strict';
@@ -422,24 +424,25 @@ function writeDoc(path,data){
   return chain[path];
 }
 const saveCat=(name,items)=>writeDoc('catalog/'+name,{items});
-async function hashPw(id,pw){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`${id}:jeekor:${pw}`));return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,'0')).join('')}
 
+/* Catalog and user listeners start after sign-in (Firestore rules require an authenticated user). */
 function subCatalog(){
-  const on=(name,fn)=>S.db.doc('catalog/'+name).onSnapshot(s=>{fn(s.exists?s.data():null);S.loaded[name]=true;onCat(name)},e=>{console.error(e);S.loaded[name]=true;onCat(name)});
-  on('users',d=>S.users=(d&&d.items)||[]);
+  (S.subs||[]).forEach(f=>f());S.subs=[];
+  const done=n=>{S.loaded[n]=true;onCat()};
+  const on=(name,fn)=>S.subs.push(S.db.doc('catalog/'+name).onSnapshot(s=>{fn(s.exists?s.data():null);done(name)},e=>{console.error(e);done(name)}));
   on('products',d=>S.products=(d&&d.items)||[]);
   on('agents',d=>S.agents=(d&&d.items)||[]);
   on('settings',d=>S.settings=Object.assign({tempMax:-18},d||{}));
+  if(isSup())S.subs.push(S.db.collection('users').onSnapshot(s=>{
+    S.users=s.docs.map(d=>d.data()).sort((x,y)=>(x.role===y.role?0:x.role==='supervisor'?1:-1)||String(x.name).localeCompare(String(y.name),'ar'));done('users')},e=>{console.error(e);done('users')}));
 }
-const onCat=debounce(name=>{
-  if(!S.me){const b=$('#loginBtn');if(b&&S.loaded.users){b.disabled=false;b.textContent='دخول'}
-    if(S.loaded.users&&!S.autoTried){S.autoTried=true;let id=null;try{id=localStorage.getItem('jk_uid')}catch(e){}const u=id&&S.users.find(x=>x.id===id);if(u)setMe(u)}
+const onCat=debounce(()=>{
+  if(!S.me)return;
+  if(!isSup())S.users=[S.me];
+  if(!S.appShown){
+    if(S.loaded.products&&S.loaded.agents&&S.loaded.settings&&S.loaded.users){S.appShown=true;renderApp();if(S.me.mustChange)changePwModal(true)}
     return}
-  const me=S.users.find(x=>x.id===S.me.id);
-  if(S.loaded.users&&!me){doLogout();toast('تم حذف هذا الحساب',true);return}
-  if(me&&(me.role!==S.me.role)){S.me=me;renderApp();return}
-  if(me)S.me=me;
-  if(name!=='users'||true)S.cur&&S.cur.update&&S.cur.update();
+  S.cur&&S.cur.update&&S.cur.update();
 },80);
 
 function subscribeReports(){
@@ -465,9 +468,11 @@ function presetRange(p){
 }
 function setRange(r){S.range=r;subscribeReports()}
 
-/* ---------- login / session ---------- */
+/* ---------- login / session (Firebase Authentication) ---------- */
+const AUTH_MSG={'auth/invalid-credential':'البريد الإلكتروني أو كلمة المرور غير صحيحة','auth/wrong-password':'البريد الإلكتروني أو كلمة المرور غير صحيحة','auth/user-not-found':'البريد الإلكتروني أو كلمة المرور غير صحيحة','auth/invalid-email':'البريد الإلكتروني غير صحيح','auth/too-many-requests':'محاولات كثيرة، انتظر قليلاً ثم أعد المحاولة','auth/network-request-failed':'تعذر الاتصال بالإنترنت','auth/user-disabled':'تم تعطيل هذا الحساب'};
+const authMsg=e=>AUTH_MSG[e&&e.code]||'تعذر تسجيل الدخول، حاول مرة أخرى';
 function renderLogin(msg){
-  S.cur=null;S.me=null;
+  S.cur=null;
   root.innerHTML=`<div class="login">
   <section class="brandp"><svg class="frost" viewBox="0 0 200 200" fill="none" stroke="#fff" stroke-width="2" aria-hidden="true"><g id="a"><path d="M100 10v180M100 30l-22-14M100 30l22-14M100 60l-30-20M100 60l30-20M100 90l-26-17M100 90l26-17"/></g><use href="#a" transform="rotate(60 100 100)"/><use href="#a" transform="rotate(120 100 100)"/></svg>
    <img class="logo" src="${LOGO}" alt="جيكور">
@@ -478,38 +483,56 @@ function renderLogin(msg){
    ${msg?`<div class="err" role="alert">${esc(msg)}</div>`:''}
    <div class="field"><label for="em">البريد الإلكتروني</label><input id="em" type="email" inputmode="email" autocomplete="username" dir="ltr" required></div>
    <div class="field"><label for="pw">كلمة المرور</label><input id="pw" type="password" autocomplete="current-password" dir="ltr" required></div>
-   <button class="btn primary big" id="loginBtn" type="submit" ${S.loaded.users?'':'disabled'}>${S.loaded.users?'دخول':'جارٍ التحميل…'}</button>
+   <button class="btn primary big" id="loginBtn" type="submit">دخول</button>
   </form>${formStrip()}</section></div>`;
   $('#lf').addEventListener('submit',async e=>{
-    e.preventDefault();const em=$('#em').value.trim().toLowerCase(),pw=$('#pw').value;
-    const u=S.users.find(x=>(x.email||'').toLowerCase()===em);
-    const ok=u&&(await hashPw(u.id,pw))===u.passHash;
-    if(!ok){S.fails=(S.fails||0)+1;await sleep(Math.min(S.fails*600,4000));renderLogin('البريد الإلكتروني أو كلمة المرور غير صحيحة');return}
-    setMe(u);
+    e.preventDefault();const btn=$('#loginBtn');btn.disabled=true;btn.textContent='جارٍ الدخول…';
+    try{await S.auth.signIn($('#em').value.trim(),$('#pw').value)}
+    catch(err){S.fails=(S.fails||0)+1;await sleep(Math.min(S.fails*500,3000));renderLogin(authMsg(err))}
   });
 }
-function setMe(u){
-  S.me=u;try{localStorage.setItem('jk_uid',u.id)}catch(e){}
+function startAuth(){
+  S.auth.onChange(u=>{
+    if(!u){cleanup();const m=S.loginMsg;S.loginMsg=null;renderLogin(m);return}
+    if(S.me&&S.me.id===u.uid)return;
+    root.innerHTML='<div class="empty" style="min-height:100vh">جارٍ التحميل…</div>';
+    S.unsubMe&&S.unsubMe();
+    S.unsubMe=S.db.doc('users/'+u.uid).onSnapshot(s=>{
+      if(!s.exists){failLogin('هذا الحساب غير مسجَّل في النظام، راجع المشرف');return}
+      const p=Object.assign({},s.data(),{id:u.uid,email:u.email});
+      if(p.active===false){failLogin('تم تعطيل هذا الحساب، راجع المشرف');return}
+      const prev=S.me;S.me=p;
+      if(!prev||prev.role!==p.role)enterApp();else onCat();
+    },e=>{console.error(e);failLogin('تعذر قراءة بيانات الحساب')});
+  });
+}
+function enterApp(){
+  S.appShown=false;S.reports=[];S.users=isSup()?[]:[S.me];
+  S.loaded={users:!isSup(),products:false,agents:false,settings:false,reports:false};
   if(isSup())S.range=presetRange('month');
-  subscribeReports();renderApp();
-  if(u.mustChange)changePwModal(true);
+  subCatalog();subscribeReports();
+  setTimeout(()=>{if(S.me&&!S.appShown)toast('تعذر الوصول إلى قاعدة البيانات حالياً',true)},10000);
 }
-function doLogout(){
-  S.unsubR&&S.unsubR();S.unsubR=null;S.reports=[];S.me=null;S.form=null;killCharts();document.body.classList.remove('pres');
-  try{localStorage.removeItem('jk_uid')}catch(e){}
-  S.autoTried=true;renderLogin();
+function cleanup(){
+  S.unsubR&&S.unsubR();S.unsubR=null;(S.subs||[]).forEach(f=>f());S.subs=[];S.unsubMe&&S.unsubMe();S.unsubMe=null;
+  S.form=null;S.reports=[];S.users=[];S.products=[];S.agents=[];S.me=null;S.appShown=false;S.cur=null;killCharts();document.body.classList.remove('pres');
 }
+function failLogin(msg){S.loginMsg=msg;cleanup();S.auth.signOut().catch(()=>{})}
+async function doLogout(){try{await flushForm()}catch(e){}cleanup();try{await S.auth.signOut()}catch(e){}}
 function changePwModal(forced){
   const body=document.createElement('div');body.className='stack';
-  body.innerHTML=`${forced?'<div class="muted">هذه أول مرة تدخل فيها. اختر كلمة مرور جديدة خاصة بك.</div>':''}
+  body.innerHTML=`${forced?'<div class="muted">هذه أول مرة تدخل فيها. اختر كلمة مرور جديدة خاصة بك.</div>':'<div class="field"><label for="np0">كلمة المرور الحالية</label><input id="np0" type="password" dir="ltr" autocomplete="current-password"></div>'}
    <div class="field"><label for="np1">كلمة المرور الجديدة (6 أحرف على الأقل)</label><input id="np1" type="password" dir="ltr" autocomplete="new-password"></div>
    <div class="field"><label for="np2">تأكيد كلمة المرور</label><input id="np2" type="password" dir="ltr" autocomplete="new-password"></div><div id="npe"></div>`;
-  modal({title:'تغيير كلمة المرور',body,small:true,locked:forced,actions:[...(forced?[]:[{label:'إلغاء'}]),{label:'حفظ',cls:'primary',fn:async()=>{
-    const a=$('#np1',body).value,b=$('#np2',body).value,er=$('#npe',body);
-    if(a.length<6){er.innerHTML='<div class="err">كلمة المرور قصيرة</div>';return false}
-    if(a!==b){er.innerHTML='<div class="err">كلمتا المرور غير متطابقتين</div>';return false}
-    const h=await hashPw(S.me.id,a);
-    await saveCat('users',S.users.map(u=>u.id===S.me.id?Object.assign({},u,{passHash:h,mustChange:false}):u));
+  modal({title:'تغيير كلمة المرور',body,small:true,locked:forced,actions:[...(forced?[{label:'تسجيل الخروج',fn:()=>{doLogout()}}]:[{label:'إلغاء'}]),{label:'حفظ',cls:'primary',fn:async()=>{
+    const a=$('#np1',body).value,b=$('#np2',body).value,er=$('#npe',body),cur=forced?null:$('#np0',body).value;
+    const bad=m=>{er.innerHTML=`<div class="err">${esc(m)}</div>`;return false};
+    if(!forced&&!cur)return bad('أدخل كلمة المرور الحالية');
+    if(a.length<6)return bad('كلمة المرور قصيرة');
+    if(a!==b)return bad('كلمتا المرور غير متطابقتين');
+    try{await S.auth.changePassword(cur,a)}catch(e){
+      const c=e&&e.code;return bad(c==='auth/requires-recent-login'?'انتهت صلاحية الجلسة، سجّل الدخول من جديد ثم غيّر كلمة المرور':(c==='auth/wrong-password'||c==='auth/invalid-credential')?'كلمة المرور الحالية غير صحيحة':c==='auth/weak-password'?'كلمة المرور ضعيفة':'تعذر تغيير كلمة المرور')}
+    if(S.me.mustChange){try{await S.db.doc('users/'+S.me.id).update({mustChange:false})}catch(e){console.error(e)}}
     toast('تم تغيير كلمة المرور');
   }}]});
 }
@@ -585,7 +608,7 @@ function validate(R){
   if(!R.packing)m.push('الرص واللف');
   return m;
 }
-function flushForm(){const f=S.form;if(f){f.flush();S.form=null}}
+function flushForm(){const f=S.form;if(f){S.form=null;return f.flush()}return Promise.resolve()}
 function mountForm(host,R,opts={}){
   flushForm();
   const readonly=false;let saveTimer=null,dirty=false;
@@ -619,7 +642,7 @@ function mountForm(host,R,opts={}){
     try{await writeDoc('reports/'+R.id,R);stat.textContent='تم الحفظ';stat.className='chip good'}catch(e){stat.textContent='لم يُحفظ';stat.className='chip bad';dirty=true}};
   const prog=()=>{const ok=[R.agent,R.place,R.tempBefore!=null,R.truck.trim(),R.tempAfter!=null,R.clean,R.gps,R.truckType,R.packing,R.lines.some(l=>l.name&&+l.cartons>0&&l.prod)].filter(Boolean).length;const p=ok*10;$('#progB',host).style.width=p+'%';$('#progT',host).textContent=p+'%'};
   const touch=()=>{prog();dirty=true;stat.textContent='تعديلات غير محفوظة';stat.className='chip warn';clearTimeout(saveTimer);saveTimer=setTimeout(save,700)};
-  S.form={flush:()=>{if(dirty)save()},id:R.id};
+  S.form={flush:()=>dirty?save():Promise.resolve(),id:R.id};
   // agent
   const agentNames=()=>S.agents.map(a=>a.name);
   combo($('#fAgent',host),{items:agentNames(),value:R.agent,placeholder:'ابحث أو اختر الوكيل',allowCustom:true,onChange:async v=>{
@@ -933,13 +956,14 @@ function catView(name,title,cols){return{mount(h){
 VIEWS.products=catView('products','المنتجات');
 VIEWS.agents=catView('agents','الوكلاء');
 // users
-VIEWS.users={mount(h){h.innerHTML=`<div class="pagehead"><h2>المستخدمون</h2><button class="btn primary" type="button" data-act="add-users">${ic('plus')}إضافة مستخدم</button></div><div id="ut"></div>`},update(){
+VIEWS.users={mount(h){h.innerHTML=`<div class="pagehead"><h2>المستخدمون</h2><div class="row"><button class="btn" type="button" data-act="bulk-users">${ic('users')}إنشاء حسابات من القائمة الأولية</button><button class="btn primary" type="button" data-act="add-users">${ic('plus')}إضافة مستخدم</button></div></div><div id="ut"></div>`},update(){
   const t=$('#ut');if(!t)return;
-  t.innerHTML=`<div class="tbl"><table><thead><tr><th>الاسم</th><th>البريد</th><th>الدور</th><th>الكود الوظيفي</th><th style="width:300px"></th></tr></thead><tbody>${S.users.map(u=>`<tr><td>${esc(u.name)}</td><td dir="ltr" style="text-align:end">${esc(u.email)}</td><td><span class="chip ${u.role==='supervisor'?'good':''}">${u.role==='supervisor'?'مشرف':'أخصائي جودة'}</span></td><td class="num">${esc(u.code)||'—'}</td><td><div class="row"><button class="btn sm" type="button" data-act="edit-users" data-id="${esc(u.id)}">تعديل</button><button class="btn sm" type="button" data-act="pw-users" data-id="${esc(u.id)}">كلمة مرور جديدة</button>${u.id!==S.me.id?`<button class="btn sm danger" type="button" data-act="del-users" data-id="${esc(u.id)}">حذف</button>`:''}</div></td></tr>`).join('')}</tbody></table></div>`;
+  t.innerHTML=`<div class="tbl"><table><thead><tr><th>الاسم</th><th>البريد</th><th>الدور</th><th>الكود الوظيفي</th><th>الحالة</th><th style="width:330px"></th></tr></thead><tbody>${S.users.map(u=>`<tr style="${u.active===false?'opacity:.6':''}"><td>${esc(u.name)}</td><td dir="ltr" style="text-align:end">${esc(u.email)}</td><td><span class="chip ${u.role==='supervisor'?'good':''}">${u.role==='supervisor'?'مشرف':'أخصائي جودة'}</span></td><td class="num">${esc(u.code)||'—'}</td><td>${u.active===false?'<span class="chip bad">معطّل</span>':u.mustChange?'<span class="chip warn">لم يغيّر كلمته</span>':'<span class="chip good">فعّال</span>'}</td><td><div class="row"><button class="btn sm" type="button" data-act="edit-users" data-id="${esc(u.id)}">تعديل</button><button class="btn sm" type="button" data-act="pw-users" data-id="${esc(u.id)}">رابط إعادة كلمة المرور</button>${u.id!==S.me.id?`<button class="btn sm danger" type="button" data-act="toggle-users" data-id="${esc(u.id)}">${u.active===false?'تفعيل':'تعطيل'}</button>`:''}</div></td></tr>`).join('')}</tbody></table></div>`;
 }};
 // settings
 VIEWS.settings={mount(h){
   h.innerHTML=`<div class="pagehead"><h2>الإعدادات</h2></div><div class="stack" style="max-width:520px"><div class="card stack"><h3>حد الحرارة بعد التحميل</h3><div class="muted small">أي تحميل تزيد حرارته بعد التحميل عن هذا الحد يظهر كمخالفة في اللوحة.</div><div class="field"><label for="sTemp">الحد الأعلى °م</label><input id="sTemp" type="text" inputmode="decimal" dir="ltr" value="${S.settings.tempMax}"></div><button class="btn primary" type="button" id="sSave">حفظ</button></div>
+  <div class="card stack"><h3>البيانات الأولية</h3><div class="muted small">استيراد قائمة المنتجات والوكلاء من الملفات المرفقة مع المشروع. متاح فقط عندما تكون القائمتان فارغتين.</div><button class="btn" type="button" data-act="seed" ${S.products.length||S.agents.length?'disabled':''}>استيراد المنتجات والوكلاء</button></div>
   <div class="card stack"><h3>حسابي</h3><div>${esc(S.me.name)} · <span dir="ltr">${esc(S.me.email)}</span></div><button class="btn" type="button" data-act="mypw">تغيير كلمة المرور</button></div></div>`;
   $('#sSave').onclick=async()=>{const v=toNum($('#sTemp').value);if(v==null){toast('أدخل رقماً صحيحاً',true);return}await writeDoc('catalog/settings',Object.assign({},S.settings,{tempMax:v}));toast('تم الحفظ')};
 }};
@@ -947,7 +971,7 @@ VIEWS.settings={mount(h){
 /* ---------- catalog modals ---------- */
 function formModal({title,fields,onSave}){
   const body=document.createElement('div');body.className='stack';
-  body.innerHTML=fields.map(f=>`<div class="field"><label for="m_${f.k}">${f.label}</label>${f.options?`<select id="m_${f.k}">${f.options.map(o=>`<option value="${esc(o[0])}"${o[0]===f.value?' selected':''}>${esc(o[1])}</option>`).join('')}</select>`:`<input id="m_${f.k}" type="${f.type||'text'}" value="${esc(f.value??'')}" ${f.dir?`dir="${f.dir}"`:''} autocomplete="off">`}</div>`).join('')+'<div id="merr"></div>';
+  body.innerHTML=fields.map(f=>`<div class="field"><label for="m_${f.k}">${f.label}</label>${f.options?`<select id="m_${f.k}">${f.options.map(o=>`<option value="${esc(o[0])}"${o[0]===f.value?' selected':''}>${esc(o[1])}</option>`).join('')}</select>`:`<input id="m_${f.k}" type="${f.type||'text'}" value="${esc(f.value??'')}" ${f.dir?`dir="${f.dir}"`:''} autocomplete="off"${f.readonly?' disabled':''}>`}</div>`).join('')+'<div id="merr"></div>';
   modal({title,body,small:true,actions:[{label:'إلغاء'},{label:'حفظ',cls:'primary',fn:async()=>{
     const v={};fields.forEach(f=>v[f.k]=$('#m_'+f.k,body).value.trim());
     const err=await onSave(v);if(err){$('#merr',body).innerHTML=`<div class="err">${esc(err)}</div>`;return false}}}]});
@@ -961,14 +985,50 @@ const CAT={
  agents:{one:'الوكيل',list:()=>S.agents,fields:p=>[{k:'name',label:'اسم الوكيل',value:p?.name}],
   save:async(v,p)=>{if(!v.name)return'أدخل اسم الوكيل';if(S.agents.some(x=>norm(x.name)===norm(v.name)&&x.id!==p?.id))return'هذا الوكيل موجود مسبقاً';
    await saveCat('agents',p?S.agents.map(x=>x.id===p.id?Object.assign({},x,{name:v.name}):x):[...S.agents,{id:'a'+uid(),name:v.name}])}},
- users:{one:'المستخدم',list:()=>S.users,fields:p=>[{k:'name',label:'الاسم الكامل',value:p?.name},{k:'email',label:'البريد الإلكتروني',type:'email',value:p?.email,dir:'ltr'},{k:'role',label:'الدور',value:p?.role||'inspector',options:[['inspector','أخصائي جودة'],['supervisor','مشرف']]},{k:'code',label:'الكود الوظيفي',value:p?.code,dir:'ltr'},...(p?[]:[{k:'pw',label:'كلمة المرور المؤقتة',value:'',dir:'ltr'}])],
-  save:async(v,p)=>{if(!v.name||!v.email)return'الاسم والبريد مطلوبان';if(S.users.some(x=>x.email.toLowerCase()===v.email.toLowerCase()&&x.id!==p?.id))return'هذا البريد مستخدم';
-   if(p){if(p.id===S.me.id&&v.role!==p.role)return'لا يمكنك تغيير دورك';await saveCat('users',S.users.map(x=>x.id===p.id?Object.assign({},x,{name:v.name,email:v.email,role:v.role,code:v.code}):x))}
-   else{if(v.pw.length<4)return'كلمة المرور المؤقتة قصيرة';const id='u'+uid();await saveCat('users',[...S.users,{id,name:v.name,email:v.email,role:v.role,code:v.code,passHash:await hashPw(id,v.pw),mustChange:true}])}}}
+ users:{one:'المستخدم',list:()=>S.users,fields:p=>p
+   ?[{k:'name',label:'الاسم الكامل',value:p.name},{k:'email',label:'البريد الإلكتروني (لا يتغير)',type:'email',value:p.email,dir:'ltr',readonly:true},{k:'role',label:'الدور',value:p.role,options:[['inspector','أخصائي جودة'],['supervisor','مشرف']]},{k:'code',label:'الكود الوظيفي',value:p.code,dir:'ltr'}]
+   :[{k:'name',label:'الاسم الكامل',value:''},{k:'email',label:'البريد الإلكتروني',type:'email',value:'',dir:'ltr'},{k:'role',label:'الدور',value:'inspector',options:[['inspector','أخصائي جودة'],['supervisor','مشرف']]},{k:'code',label:'الكود الوظيفي',value:'',dir:'ltr'},{k:'pw',label:'كلمة مرور مؤقتة (اتركها فارغة للتوليد التلقائي)',value:'',dir:'ltr'}],
+  save:async(v,p)=>{
+   if(!v.name)return'الاسم مطلوب';
+   if(p){if(p.id===S.me.id&&v.role!==p.role)return'لا يمكنك تغيير دورك';await S.db.doc('users/'+p.id).update({name:v.name,role:v.role,code:v.code});return}
+   if(!v.email)return'البريد مطلوب';
+   const pw=v.pw||genPw();if(pw.length<6)return'كلمة المرور 6 أحرف على الأقل';
+   try{await createAccount({name:v.name,email:v.email,role:v.role,code:v.code},pw)}catch(e){return accErr(e)}
+   setTimeout(()=>showCreds([{name:v.name,email:v.email,pw}]),0)}}
 };
-function resetPwModal(u){
-  formModal({title:'كلمة مرور جديدة: '+u.name,fields:[{k:'pw',label:'كلمة المرور المؤقتة',value:'',dir:'ltr'}],onSave:async v=>{if(v.pw.length<4)return'كلمة المرور قصيرة';
-    const h=await hashPw(u.id,v.pw);await saveCat('users',S.users.map(x=>x.id===u.id?Object.assign({},x,{passHash:h,mustChange:true}):x));toast('تم تعيين كلمة مرور مؤقتة')}});
+function genPw(){const A='abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';const a=new Uint32Array(10);crypto.getRandomValues(a);return Array.from(a,x=>A[x%A.length]).join('')}
+const ACC_ERR={'auth/email-already-in-use':'هذا البريد مسجَّل مسبقاً','auth/invalid-email':'البريد الإلكتروني غير صحيح','auth/weak-password':'كلمة المرور ضعيفة','auth/network-request-failed':'تعذر الاتصال بالإنترنت','auth/operation-not-allowed':'فعّل طريقة البريد وكلمة المرور في Firebase Authentication'};
+const accErr=e=>ACC_ERR[e&&e.code]||(e&&e.code==='permission-denied'?'ليست لديك صلاحية لهذا الإجراء':'تعذر إنشاء الحساب');
+async function createAccount({name,email,role,code},pw){
+  const id=await S.auth.createUser(email,pw);
+  await S.db.doc('users/'+id).set({name,email,role,code:code||'',active:true,mustChange:true,createdAt:Date.now()});
+}
+function showCreds(list){
+  const body=document.createElement('div');body.className='stack';
+  body.innerHTML=`<div class="err" style="background:var(--warn-soft);color:var(--warn)">كلمات المرور هذه تظهر مرة واحدة فقط. سلّمها لأصحابها أو نزّل الملف الآن. سيُطلب من كل مستخدم تغييرها عند أول دخول.</div>
+   <div class="tbl"><table style="min-width:420px"><thead><tr><th>الاسم</th><th>البريد</th><th>كلمة المرور المؤقتة</th></tr></thead><tbody>${list.map(c=>`<tr><td>${esc(c.name)}</td><td dir="ltr" style="text-align:end">${esc(c.email)}</td><td dir="ltr" style="text-align:end;font-family:monospace">${esc(c.pw)}</td></tr>`).join('')}</tbody></table></div>`;
+  const csv='﻿'+'الاسم,البريد,كلمة المرور المؤقتة\n'+list.map(c=>[c.name,c.email,c.pw].map(x=>'"'+String(x).replace(/"/g,'""')+'"').join(',')).join('\n');
+  modal({title:'بيانات الدخول المؤقتة',body,actions:[{label:'نسخ',keep:true,fn:async()=>{try{await navigator.clipboard.writeText(list.map(c=>`${c.name}\t${c.email}\t${c.pw}`).join('\n'));toast('تم النسخ')}catch(e){toast('تعذر النسخ',true)}return false}},{label:'تنزيل CSV',keep:true,fn:()=>{saveFile('jeekor-temporary-logins.csv',new Blob([csv],{type:'text/csv;charset=utf-8'}));return false}},{label:'تم',cls:'primary'}]});
+}
+async function bulkUsers(){
+  let seed;try{const r=await fetch('data/seed/users.json');if(!r.ok)throw 0;seed=(await r.json()).items||[]}catch(e){toast('تعذر قراءة ملف المستخدمين الأولي',true);return}
+  const have=new Set(S.users.map(u=>(u.email||'').toLowerCase()));
+  const body=document.createElement('div');body.className='stack';
+  body.innerHTML='<div class="muted small">راجع البريد الحقيقي لكل مستخدم قبل الإنشاء، فلا يمكن تغيير البريد بعد إنشاء الحساب. تُنشأ لكل مستخدم كلمة مرور مؤقتة عشوائية تظهر لك مرة واحدة.</div>'+seed.map((u,i)=>`<div class="line"><label class="row"><input type="checkbox" data-i="${i}" ${have.has((u.email||'').toLowerCase())?'':'checked'}><b>${esc(u.name)}</b><span class="chip ${u.role==='supervisor'?'good':''}">${u.role==='supervisor'?'مشرف':'أخصائي جودة'}</span></label><input type="email" dir="ltr" data-e="${i}" value="${esc(u.email)}" aria-label="البريد"></div>`).join('')+'<div id="merr"></div>';
+  modal({title:'إنشاء حسابات من القائمة الأولية',body,actions:[{label:'إلغاء'},{label:'إنشاء المحدد',cls:'primary',fn:async()=>{
+    const todo=$$('input[type=checkbox]:checked',body).map(c=>+c.dataset.i);if(!todo.length){$('#merr',body).innerHTML='<div class="err">لم تحدد أحداً</div>';return false}
+    toast('جارٍ إنشاء الحسابات…');const ok=[],fail=[];
+    for(const i of todo){const u=seed[i],email=$(`[data-e="${i}"]`,body).value.trim(),pw=genPw();
+      try{await createAccount({name:u.name,email,role:u.role,code:u.code},pw);ok.push({name:u.name,email,pw})}catch(e){fail.push(`${u.name}: ${accErr(e)}`)}}
+    setTimeout(()=>{if(ok.length)showCreds(ok);if(fail.length)modal({title:'تعذر إنشاء بعض الحسابات',body:`<div class="stack">${fail.map(f=>`<div class="err">${esc(f)}</div>`).join('')}</div>`,actions:[{label:'إغلاق'}]})},0);
+  }}]});
+}
+async function seedCatalog(){
+  try{
+    const g=async f=>{const r=await fetch('data/seed/'+f);if(!r.ok)throw new Error(f);return r.json()};
+    const [p,a,st]=await Promise.all([g('products.json'),g('agents.json'),g('settings.json')]);
+    await writeDoc('catalog/products',p);await writeDoc('catalog/agents',a);await writeDoc('catalog/settings',st);toast('تم استيراد البيانات الأولية');
+  }catch(e){console.error(e);toast('تعذر الاستيراد',true)}
 }
 
 /* ---------- exports ---------- */
@@ -978,9 +1038,12 @@ function flatRows(list,product){
   list.forEach(r=>{let ls=r.lines||[];if(product)ls=ls.filter(l=>l.name===product);if(!ls.length){if(!product)rows.push(base(r,null));return}ls.forEach(l=>rows.push(base(r,l)))});
   return rows;
 }
-async function saveFile(name,data){
-  if(!S.dl){toast('التنزيل غير متاح في هذا العرض',true);return}
-  try{await S.dl.save({filename:name,data});toast('تم التنزيل')}catch(e){if(e&&e.code!=='declined')toast('تعذر التنزيل',true)}
+function saveFile(name,data){
+  try{
+    const blob=data instanceof Blob?data:new Blob([data]);const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');a.href=url;a.download=name;a.rel='noopener';document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),10000);toast('تم التنزيل');
+  }catch(e){console.error(e);toast('تعذر التنزيل',true)}
 }
 function exportXlsx(){
   const L=filtered();if(!L.length){toast('لا توجد تقارير للتصدير',true);return}
@@ -1040,9 +1103,12 @@ const ACT={
 ['products','agents','users'].forEach(n=>{
   ACT['add-'+n]=()=>formModal({title:'إضافة '+CAT[n].one,fields:CAT[n].fields(null),onSave:v=>CAT[n].save(v,null)});
   ACT['edit-'+n]=t=>{const p=CAT[n].list().find(x=>x.id===t.dataset.id);if(p)formModal({title:'تعديل '+CAT[n].one,fields:CAT[n].fields(p),onSave:v=>CAT[n].save(v,p)})};
-  ACT['del-'+n]=t=>{const p=CAT[n].list().find(x=>x.id===t.dataset.id);if(p)confirmBox(`حذف «${p.name}»؟ التقارير السابقة تبقى كما هي.`,'حذف',()=>saveCat(n,CAT[n].list().filter(x=>x.id!==p.id)),true)};
+  if(n!=='users')ACT['del-'+n]=t=>{const p=CAT[n].list().find(x=>x.id===t.dataset.id);if(p)confirmBox(`حذف «${p.name}»؟ التقارير السابقة تبقى كما هي.`,'حذف',()=>saveCat(n,CAT[n].list().filter(x=>x.id!==p.id)),true)};
 });
-ACT['pw-users']=t=>{const u=S.users.find(x=>x.id===t.dataset.id);if(u)resetPwModal(u)};
+ACT['pw-users']=t=>{const u=S.users.find(x=>x.id===t.dataset.id);if(u)confirmBox(`إرسال رابط إعادة تعيين كلمة المرور إلى ${u.email}؟ يصل الرابط فقط إذا كان البريد حقيقياً.`,'إرسال',async()=>{try{await S.auth.sendReset(u.email);toast('تم إرسال الرابط')}catch(e){toast('تعذر الإرسال',true)}})};
+ACT['toggle-users']=t=>{const u=S.users.find(x=>x.id===t.dataset.id);if(!u)return;const off=u.active!==false;confirmBox(off?`تعطيل حساب «${u.name}»؟ لن يستطيع الدخول للنظام.`:`تفعيل حساب «${u.name}»؟`,off?'تعطيل':'تفعيل',()=>S.db.doc('users/'+u.id).update({active:!off}).then(()=>toast(off?'تم التعطيل':'تم التفعيل')).catch(()=>toast('تعذر الحفظ',true)),off)};
+ACT['bulk-users']=()=>bulkUsers();
+ACT.seed=()=>seedCatalog();
 document.addEventListener('click',e=>{const t=e.target.closest('[data-act]');if(t&&ACT[t.dataset.act]){e.preventDefault();ACT[t.dataset.act](t,e)}});
 $('#exitPres').addEventListener('click',()=>{document.body.classList.remove('pres');try{document.fullscreenElement&&document.exitFullscreen()}catch(e){}VIEWS.live.update()});
 document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement&&document.body.classList.contains('pres')){document.body.classList.remove('pres');S.view==='live'&&VIEWS.live.update()}});
@@ -1053,11 +1119,9 @@ try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{re
 /* ---------- boot ---------- */
 (async function boot(){
   root.innerHTML='<div class="empty" style="min-height:100vh">جارٍ التحميل…</div>';
-  try{S.db=await window.claude.use('db')}catch(e){}
-  try{S.dl=await window.claude.use('downloads')}catch(e){}
-  if(!S.db){root.innerHTML='<div class="empty" style="min-height:100vh"><div><h2>تعذر الوصول إلى قاعدة البيانات</h2><p class="muted">سجّل الدخول إلى حسابك في Claude ثم أعد فتح الصفحة.</p></div></div>';return}
-  renderLogin();subCatalog();
-  setTimeout(()=>{if(!S.loaded.users)toast('تعذر الوصول إلى قاعدة البيانات حالياً',true)},10000);
+  let sv=null;try{sv=await window.jkReady}catch(e){console.error(e)}
+  if(!sv){root.innerHTML='<div class="empty" style="min-height:100vh"><div><h2>تعذر تحميل خدمات Firebase</h2><p class="muted">تحقق من الاتصال بالإنترنت ثم أعد فتح الصفحة.</p></div></div>';return}
+  S.db=sv.db;S.auth=sv.auth;startAuth();
 })();
 })();
 </script>

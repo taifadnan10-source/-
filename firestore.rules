@@ -1,0 +1,96 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---- helpers -------------------------------------------------------
+    function signedIn() { return request.auth != null; }
+    function hasProfile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isActive() { return hasProfile() && profile().active == true; }
+    function isSup()    { return isActive() && profile().role == 'supervisor'; }
+
+    // An inspector may add exactly one new agent to the list and change nothing else.
+    function onlyAppendsOneAgent() {
+      let o = resource.data.items;
+      let n = request.resource.data.items;
+      return request.resource.data.keys().hasOnly(['items'])
+        && n is list
+        && n.size() == o.size() + 1
+        && n[0:o.size()] == o
+        && n[o.size()] is map
+        && n[o.size()].keys().hasOnly(['id', 'name'])
+        && n[o.size()].name is string
+        && n[o.size()].name.size() > 0
+        && n[o.size()].name.size() <= 120;
+    }
+
+    function validReport() {
+      let r = request.resource.data;
+      return r.id == resource.id
+        && r.status in ['open', 'closed']
+        && r.userId is string
+        && r.lines is list && r.lines.size() <= 100
+        && r.ts is number;
+    }
+
+    // ---- user profiles (no passwords are stored here; Firebase Auth holds them) ----
+    match /users/{uid} {
+      // a user can always read their own profile; supervisors read all
+      allow read: if (signedIn() && request.auth.uid == uid) || isSup();
+
+      allow create: if isSup()
+        && request.resource.data.keys().hasAll(['name', 'email', 'role', 'active'])
+        && request.resource.data.role in ['inspector', 'supervisor'];
+
+      allow update: if
+        // supervisors manage profiles, but cannot change their own role or active flag
+        (isSup() && (request.auth.uid != uid
+          || (request.resource.data.role == resource.data.role
+              && request.resource.data.active == resource.data.active)))
+        // a user may only clear their own mustChange flag
+        || (signedIn() && request.auth.uid == uid && isActive()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChange']));
+
+      allow delete: if false;
+    }
+
+    // ---- catalog: products, agents, settings ----------------------------
+    match /catalog/{docId} {
+      allow read: if isActive();
+      allow create, update: if isSup() && docId in ['products', 'agents', 'settings'];
+      allow update: if isActive() && docId == 'agents' && onlyAppendsOneAgent();
+      allow delete: if false;
+    }
+
+    // ---- loading reports -----------------------------------------------
+    match /reports/{id} {
+      allow read: if isSup() || (isActive() && resource.data.userId == request.auth.uid);
+
+      allow create: if isActive()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.id == id
+        && request.resource.data.lines is list
+        && request.resource.data.lines.size() <= 100;
+
+      allow update: if isSup()
+        || (isActive()
+            && resource.data.userId == request.auth.uid
+            && resource.data.status == 'open'
+            && request.resource.data.userId == request.auth.uid
+            && request.resource.data.ts == resource.data.ts
+            && validReport());
+
+      allow delete: if isSup();
+    }
+
+    // everything else is closed
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
