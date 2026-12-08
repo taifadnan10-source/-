@@ -433,9 +433,18 @@ function subCatalog(){
   on('products',d=>S.products=(d&&d.items)||[]);
   on('agents',d=>S.agents=(d&&d.items)||[]);
   on('settings',d=>S.settings=Object.assign({tempMax:-18},d||{}));
-  if(isSup())S.subs.push(S.db.collection('users').onSnapshot(s=>{
-    S.users=s.docs.map(d=>d.data()).sort((x,y)=>(x.role===y.role?0:x.role==='supervisor'?1:-1)||String(x.name).localeCompare(String(y.name),'ar'));done('users')},e=>{console.error(e);done('users')}));
-}
+if(isSup()){
+  S.subs.push(S.db.collection('users').onSnapshot(s=>{
+    S.users=s.docs.map(d=>d.data()).sort((x,y)=>(x.role===y.role?0:x.role==='supervisor'?1:-1)||String(x.name).localeCompare(String(y.name),'ar'));
+    done('users');
+  },e=>{
+    console.error(e);
+    done('users');
+  }));
+}else{
+  S.users=[S.me];
+  done('users');
+}}
 const onCat=debounce(()=>{
   if(!S.me)return;
   if(!isSup())S.users=[S.me];
