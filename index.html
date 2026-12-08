@@ -541,8 +541,16 @@ function changePwModal(forced){
     if(a!==b)return bad('كلمتا المرور غير متطابقتين');
     try{await S.auth.changePassword(cur,a)}catch(e){
       const c=e&&e.code;return bad(c==='auth/requires-recent-login'?'انتهت صلاحية الجلسة، سجّل الدخول من جديد ثم غيّر كلمة المرور':(c==='auth/wrong-password'||c==='auth/invalid-credential')?'كلمة المرور الحالية غير صحيحة':c==='auth/weak-password'?'كلمة المرور ضعيفة':'تعذر تغيير كلمة المرور')}
-    if(S.me.mustChange){try{await S.db.doc('users/'+S.me.id).update({mustChange:false})}catch(e){console.error(e)}}
-    toast('تم تغيير كلمة المرور');
+if(S.me.mustChange){
+  try{
+    await S.db.doc('users/'+S.me.id).update({mustChange:false});
+    S.me.mustChange=false;
+  }catch(e){
+    console.error('MustChange update failed:',e);
+    return bad('تم تغيير كلمة المرور، لكن تعذر تحديث حالة الحساب. تحقق من الاتصال والصلاحيات.');
+  }
+}
+toast('تم تغيير كلمة المرور');    
   }}]});
 }
 
